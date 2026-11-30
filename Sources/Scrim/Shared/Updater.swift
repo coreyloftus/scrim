@@ -3,14 +3,18 @@ import AppKit
 enum Updater {
     private enum CheckResult {
         case upToDate
-        case gitUpdateAvailable(behind: Int)
-        case releaseAvailable(version: String, url: URL)
+        case updateAvailable(behind: Int?)
         case failed(String)
     }
 
     private static let git = "/usr/bin/git"
-    private static let latestReleaseAPI = URL(string: "https://api.github.com/repos/coreyloftus/scrim/releases/latest")!
-    private static let releasesPage = URL(string: "https://github.com/coreyloftus/scrim/releases")!
+    private static let remoteURL = "https://github.com/coreyloftus/scrim.git"
+    private static var progressWindow: NSWindow?
+
+    static var versionDescription: String {
+        guard let commit = installedCommit else { return currentVersion }
+        return "\(currentVersion) (\(commit.prefix(7)))"
+    }
 
     static func checkForUpdates() {
         DispatchQueue.global(qos: .userInitiated).async {
@@ -32,13 +36,11 @@ enum Updater {
     }
 
     private static func check() -> CheckResult {
-        if let repo = repoURL() {
-            return checkGit(repo: repo)
-        }
-        return checkGitHubRelease()
+        if let repo = repoURL() { return checkCheckout(repo) }
+        return checkRemote()
     }
 
-    private static func checkGit(repo: URL) -> CheckResult {
+    private static func checkCheckout(_ repo: URL) -> CheckResult {
         let fetch = run(git, ["fetch", "--quiet"], cwd: repo)
         if fetch.status != 0 {
             return .failed("Couldn't reach GitHub to check for updates.\n\n\(fetch.output)")
@@ -51,110 +53,112 @@ enum Updater {
         }
         if local.output == remote.output { return .upToDate }
 
-        let behind = Int(run(git, ["rev-list", "--count", "HEAD..@{u}"], cwd: repo).output) ?? 0
-        return .gitUpdateAvailable(behind: behind)
+        let behind = Int(run(git, ["rev-list", "--count", "HEAD..@{u}"], cwd: repo).output)
+        return .updateAvailable(behind: behind)
     }
 
-    private static func checkGitHubRelease() -> CheckResult {
-        var request = URLRequest(url: latestReleaseAPI, timeoutInterval: 15)
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("Scrim/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-
-        let semaphore = DispatchSemaphore(value: 0)
-        var outcome: CheckResult = .failed("Timed out checking GitHub releases.")
-
-        URLSession.shared.dataTask(with: request) { data, response, error in
-            defer { semaphore.signal() }
-            if let error {
-                outcome = .failed("Couldn't reach GitHub to check for updates.\n\n\(error.localizedDescription)")
-                return
-            }
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200, let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let tag = json["tag_name"] as? String else {
-                outcome = .failed("GitHub returned status \(status) while checking for releases.")
-                return
-            }
-            let latest = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-            if latest.compare(currentVersion, options: .numeric) == .orderedDescending {
-                let url = (json["html_url"] as? String).flatMap(URL.init(string:)) ?? releasesPage
-                outcome = .releaseAvailable(version: latest, url: url)
-            } else {
-                outcome = .upToDate
-            }
-        }.resume()
-
-        semaphore.wait()
-        return outcome
+    private static func checkRemote() -> CheckResult {
+        let head = run(git, ["ls-remote", remoteURL, "HEAD"])
+        guard head.status == 0, let latest = head.output.split(whereSeparator: \.isWhitespace).first else {
+            return .failed("Couldn't reach GitHub to check for updates.\n\n\(head.output)")
+        }
+        if String(latest) == installedCommit { return .upToDate }
+        return .updateAvailable(behind: nil)
     }
 
     private static func present(_ result: CheckResult) {
         switch result {
         case .upToDate:
-            info("You're up to date", "Scrim \(currentVersion) is the latest version.")
+            info("You're up to date", "Scrim \(versionDescription) is the latest version.")
 
-        case .gitUpdateAvailable(let behind):
-            let commits = behind == 1 ? "1 new commit is" : "\(behind) new commits are"
+        case .updateAvailable(let behind):
             let alert = NSAlert()
             alert.messageText = "An update is available"
-            alert.informativeText = "\(commits) available. Scrim will pull the latest changes, rebuild, and relaunch."
+            let what: String
+            switch behind {
+            case 1?: what = "1 new commit is available."
+            case let n?: what = "\(n) new commits are available."
+            case nil: what = "A newer version is available on GitHub."
+            }
+            alert.informativeText = "\(what) Scrim will download the latest version, rebuild it, and relaunch. This takes about a minute."
             alert.addButton(withTitle: "Update & Relaunch")
             alert.addButton(withTitle: "Later")
             NSApp.activate(ignoringOtherApps: true)
-            if alert.runModal() == .alertFirstButtonReturn, let repo = repoURL() {
-                performUpdate(repo: repo)
-            }
-
-        case .releaseAvailable(let version, let url):
-            let alert = NSAlert()
-            alert.messageText = "Scrim \(version) is available"
-            alert.informativeText = "You are running Scrim \(currentVersion). Open the release page or pull and run ./install.sh from the scrim repository."
-            alert.addButton(withTitle: "Open Release Page")
-            alert.addButton(withTitle: "Later")
-            NSApp.activate(ignoringOtherApps: true)
-            if alert.runModal() == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(url)
-            }
+            if alert.runModal() == .alertFirstButtonReturn { performUpdate() }
 
         case .failed(let message):
             warn("Couldn't check for updates", message)
         }
     }
 
-    private static func performUpdate(repo: URL) {
+    private static func performUpdate() {
+        showProgress()
         DispatchQueue.global(qos: .userInitiated).async {
-            let pull = run(git, ["pull", "--ff-only", "--quiet"], cwd: repo)
-            if pull.status != 0 {
-                DispatchQueue.main.async {
-                    warn("Update failed",
-                         "Couldn't pull the latest changes — you may have local edits in the checkout.\n\n\(pull.output)")
-                }
-                return
+            if let repo = repoURL() {
+                updateCheckout(repo)
+            } else {
+                updateDownloaded()
             }
-
-            let script = repo.appendingPathComponent("build.sh").path
-            let build = run("/bin/bash", [script], cwd: repo)
-            if build.status != 0 {
-                DispatchQueue.main.async {
-                    warn("Rebuild failed",
-                         "The latest changes were pulled, but rebuilding Scrim failed.\n\n\(build.output)")
-                }
-                return
-            }
-
-            DispatchQueue.main.async { relaunch() }
         }
     }
 
-    private static func relaunch() {
+    private static func updateCheckout(_ repo: URL) {
+        let pull = run(git, ["pull", "--ff-only", "--quiet"], cwd: repo)
+        if pull.status != 0 {
+            fail("Update failed",
+                 "Couldn't pull the latest changes — you may have local edits in the checkout.\n\n\(pull.output)")
+            return
+        }
+        if let error = build(in: repo) { fail("Rebuild failed", error); return }
+        DispatchQueue.main.async { relaunch(installing: nil, cleanup: nil) }
+    }
+
+    private static func updateDownloaded() {
+        let bundle = URL(fileURLWithPath: Bundle.main.bundlePath)
+        guard FileManager.default.isWritableFile(atPath: bundle.deletingLastPathComponent().path) else {
+            fail("Update failed", "Scrim can't write to \(bundle.deletingLastPathComponent().path).")
+            return
+        }
+
+        let source = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Scrim-update-\(UUID().uuidString)")
+        let clone = run(git, ["clone", "--depth", "1", remoteURL, source.path])
+        if clone.status != 0 {
+            fail("Update failed", "Couldn't download the latest version.\n\n\(clone.output)")
+            return
+        }
+        if let error = build(in: source) {
+            try? FileManager.default.removeItem(at: source)
+            fail("Rebuild failed", error)
+            return
+        }
+
+        let builtApp = source.appendingPathComponent("build/Scrim.app")
+        DispatchQueue.main.async { relaunch(installing: builtApp, cleanup: source) }
+    }
+
+    private static func build(in dir: URL) -> String? {
+        let script = dir.appendingPathComponent("build.sh").path
+        let build = run("/bin/bash", [script], cwd: dir)
+        guard build.status != 0 else { return nil }
+        return "Building the latest version failed. Check that the developer command-line tools are installed.\n\n\(build.output)"
+    }
+
+    private static func relaunch(installing newBundle: URL?, cleanup tempDir: URL?) {
         let bundlePath = Bundle.main.bundlePath
         let pid = ProcessInfo.processInfo.processIdentifier
-        let waitAndOpen = "while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"\(bundlePath)\""
+        var script = "while kill -0 \(pid) 2>/dev/null; do sleep 0.2; done; "
+        if let newBundle {
+            script += "/bin/rm -rf \"\(bundlePath)\" && /usr/bin/ditto \"\(newBundle.path)\" \"\(bundlePath)\"; "
+        }
+        if let tempDir {
+            script += "/bin/rm -rf \"\(tempDir.path)\"; "
+        }
+        script += "/usr/bin/open \"\(bundlePath)\""
 
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", waitAndOpen]
+        task.arguments = ["-c", script]
         try? task.run()
 
         NSApp.terminate(nil)
@@ -162,6 +166,10 @@ enum Updater {
 
     private static var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+    }
+
+    private static var installedCommit: String? {
+        Bundle.main.object(forInfoDictionaryKey: "GitCommit") as? String
     }
 
     private static func run(_ launchPath: String, _ args: [String], cwd: URL? = nil) -> (status: Int32, output: String) {
@@ -182,6 +190,37 @@ enum Updater {
         let output = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return (proc.terminationStatus, output)
+    }
+
+    private static func showProgress() {
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.isIndeterminate = true
+        spinner.startAnimation(nil)
+        let label = NSTextField(labelWithString: "Updating Scrim… this takes about a minute.")
+        let stack = NSStackView(views: [spinner, label])
+        stack.orientation = .horizontal
+        stack.spacing = 12
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 24, bottom: 20, right: 24)
+
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = "Scrim"
+        window.contentView = stack
+        window.setContentSize(stack.fittingSize)
+        window.level = .floating
+        window.isReleasedWhenClosed = false
+        window.center()
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        progressWindow = window
+    }
+
+    private static func fail(_ title: String, _ message: String) {
+        DispatchQueue.main.async {
+            progressWindow?.close()
+            progressWindow = nil
+            warn(title, message)
+        }
     }
 
     private static func info(_ title: String, _ message: String) {
