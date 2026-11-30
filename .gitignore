@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+build/
+Scrim.app/
+Scrim.iconset/
+.DS_Store
