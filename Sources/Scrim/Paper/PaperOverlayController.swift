@@ -34,6 +34,7 @@ final class PaperOverlayController {
     // Hide while macOS screencaptureui is active so it does not capture the overlay window.
     private static let screenshotToolID = "com.apple.screencaptureui"
     private static let screenshotToolStartupGrace: TimeInterval = 2
+    private static let screenshotToolStaleAfter: TimeInterval = 60
     private var screenshotToolShowing = false
     private var screenshotToolSeen: [pid_t: Date] = [:]
 
@@ -52,10 +53,11 @@ final class PaperOverlayController {
         let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: Self.screenshotToolID).map(\.processIdentifier))
         screenshotToolSeen = screenshotToolSeen.filter { pids.contains($0.key) }
         for pid in pids where screenshotToolSeen[pid] == nil { screenshotToolSeen[pid] = Date() }
-        guard !pids.isEmpty else { return false }
+        let live = pids.filter { -(screenshotToolSeen[$0]?.timeIntervalSinceNow ?? 0) < Self.screenshotToolStaleAfter }
+        guard !live.isEmpty else { return false }
         if screenshotToolSeen.values.contains(where: { -$0.timeIntervalSinceNow < Self.screenshotToolStartupGrace }) { return true }
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-        return windows.contains { pids.contains(($0[kCGWindowOwnerPID as String] as? pid_t) ?? 0) }
+        return windows.contains { live.contains(($0[kCGWindowOwnerPID as String] as? pid_t) ?? 0) }
     }
 
     private func pollScreenshotTool() {
